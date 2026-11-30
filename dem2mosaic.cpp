@@ -960,7 +960,7 @@ int main(int argc, char **argv)
     const std::filesystem::path out_dir(argv[4]);
 
     const std::filesystem::path labeling_file;
-    const bool write_intermediate_results = true;
+    const bool write_intermediate_results = false;
 
     auto t1 = std::chrono::steady_clock::now();
 
@@ -1060,7 +1060,7 @@ int main(int argc, char **argv)
         try
         {
             std::cout << "View selection" << std::endl;
-            labels = view_selection(data_costs, mesh, tile_cost, pairwise_cost, n_views);
+            // labels = view_selection(data_costs, mesh, tile_cost, pairwise_cost, n_views);
             std::cout << "View Selection at: " << std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t1).count() << std::endl;
             if (is_lwir)
             {
