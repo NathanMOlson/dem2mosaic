@@ -231,8 +231,6 @@ cv::Mat read_jxl(const std::filesystem::path &filepath, cv::Mat &mask)
     cv::Mat img;
     std::vector<uint8_t> icc_profile;
 
-    int current_buffer = 0;
-
     for (;;)
     {
         JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
@@ -292,43 +290,54 @@ cv::Mat read_jxl(const std::filesystem::path &filepath, cv::Mat &mask)
         else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER)
         {
             size_t buffer_size;
-            size_t pixels_buffer_size;
-            if (current_buffer == 0)
+            auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
+            if (JXL_DEC_SUCCESS != res)
             {
-                auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
-                if (JXL_DEC_SUCCESS != res)
-                {
-                    std::cout << "JxlDecoderImageOutBufferSize failed " << res << std::endl;
-                    // return cv::Mat();
-                }
-                pixels_buffer_size = img.elemSize() * img.total();
+                std::cout << "JxlDecoderImageOutBufferSize failed " << res << std::endl;
+                // return cv::Mat();
             }
-            else
-            {
-                auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
-                if (JXL_DEC_SUCCESS != res)
-                {
-                    std::cout << "JxlDecoderExtraChannelBufferSize failed " << res << std::endl;
-                    // return cv::Mat();
-                }
-                mask = cv::Mat(info.ysize, info.xsize, CV_8UC1);
-                pixels_buffer_size = mask.elemSize() * mask.total();
-            }
+            size_t pixels_buffer_size = img.elemSize() * img.total();
 
             if (buffer_size != pixels_buffer_size)
             {
                 std::cout << "Invalid out buffer size " << buffer_size << " " << pixels_buffer_size << std::endl;
                 // return cv::Mat();
             }
-            void *pixels_buffer = static_cast<void *>(img.data);
             if (JXL_DEC_SUCCESS != JxlDecoderSetImageOutBuffer(dec.get(), &format,
-                                                               pixels_buffer,
+                                                               static_cast<void *>(img.data),
                                                                pixels_buffer_size))
             {
                 std::cout << "JxlDecoderSetImageOutBuffer failed" << std::endl;
                 return cv::Mat();
             }
-            current_buffer++;
+
+            if (info.num_extra_channels > 0)
+            {
+                JxlPixelFormat alpha_format{info.num_color_channels, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+                auto res = JxlDecoderExtraChannelBufferSize(dec.get(), &alpha_format, &buffer_size, 0);
+                if (JXL_DEC_SUCCESS != res)
+                {
+                    std::cout << "JxlDecoderExtraChannelBufferSize failed " << res << std::endl;
+                    mask = cv::Mat();
+                    continue;
+                }
+                pixels_buffer_size = info.ysize * info.xsize;
+                if (buffer_size != pixels_buffer_size)
+                {
+                    std::cout << "Invalid out buffer size " << buffer_size << " " << pixels_buffer_size << std::endl;
+                    mask = cv::Mat();
+                    continue;
+                }
+                mask = cv::Mat(info.ysize, info.xsize, CV_8U);
+                if (JXL_DEC_SUCCESS != JxlDecoderSetExtraChannelBuffer(dec.get(), &alpha_format,
+                                                                       static_cast<void *>(mask.data),
+                                                                       pixels_buffer_size, 0))
+                {
+                    std::cout << "JxlDecoderSetExtraChannelBuffer failed" << std::endl;
+                    mask = cv::Mat();
+                    continue;
+                }
+            }
         }
         else if (status == JXL_DEC_FULL_IMAGE)
         {
@@ -696,14 +705,6 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
         return;
     }
 
-    face_info->fully_visible = inside(corners);
-    // std::cout << face_info->view_id << ": " << area << std::endl;
-
-    // if(face_info->fully_visible)
-    // {
-    //     std::cout<<"Fully visible: "<<area<<std::endl;
-    // }
-
     float gmi = 0;
     constexpr bool preserve_max = false;
     cv::Mat tile = GetTile(corners, cv::INTER_LINEAR, cv::BORDER_REPLICATE, preserve_max);
@@ -715,11 +716,23 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
     face_info->br.reserve(tile.channels());
     face_info->bl.reserve(tile.channels());
 
+    cv::Mat mask = get_tile(corners, _mask, _tile_width, _scale,
+                            cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max);
+    if (mask.channels() == 3 || mask.type() != CV_8U)
+    {
+        throw std::runtime_error("bad mask format");
+    }
+    face_info->num_valid_pixels = cv::countNonZero(mask);
+    if(face_info->num_valid_pixels == 0)
+    {
+        return;
+    }
+    face_info->fully_visible = (face_info->num_valid_pixels == _tile_width * _tile_width);
+
+    std::vector<cv::Mat> tile_channels;
+    cv::split(tile_f, tile_channels);
     if (face_info->fully_visible)
     {
-        face_info->num_valid_pixels = _tile_width * _tile_width;
-        std::vector<cv::Mat> tile_channels;
-        cv::split(tile_f, tile_channels);
         for (const auto &tile_channel : tile_channels)
         {
             face_info->tl.push_back(_weight_tl.dot(tile_channel));
@@ -727,6 +740,7 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
             face_info->br.push_back(_weight_br.dot(tile_channel));
             face_info->bl.push_back(_weight_bl.dot(tile_channel));
         }
+
         face_info->tl_w = 1;
         face_info->tr_w = 1;
         face_info->br_w = 1;
@@ -734,26 +748,12 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
     }
     else
     {
-        cv::Mat mask = get_tile(corners, _mask, _tile_width, _scale,
-                                cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max);
-        if (mask.channels() == 3 || mask.type() != CV_8U)
-        {
-            throw std::runtime_error("bad mask format");
-        }
-        face_info->num_valid_pixels = cv::countNonZero(mask);
         cv::Mat weight_tl, weight_tr, weight_br, weight_bl;
         _weight_tl.copyTo(weight_tl, mask);
         _weight_tr.copyTo(weight_tr, mask);
         _weight_br.copyTo(weight_br, mask);
         _weight_bl.copyTo(weight_bl, mask);
 
-        face_info->tl_w = cv::sum(weight_tl)[0];
-        face_info->tr_w = cv::sum(weight_tr)[0];
-        face_info->br_w = cv::sum(weight_br)[0];
-        face_info->bl_w = cv::sum(weight_bl)[0];
-
-        std::vector<cv::Mat> tile_channels;
-        cv::split(tile_f, tile_channels);
         for (const auto &tile_channel : tile_channels)
         {
             face_info->tl.push_back(weight_tl.dot(tile_channel));
@@ -761,6 +761,11 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
             face_info->br.push_back(weight_br.dot(tile_channel));
             face_info->bl.push_back(weight_bl.dot(tile_channel));
         }
+
+        face_info->tl_w = cv::sum(weight_tl)[0];
+        face_info->tr_w = cv::sum(weight_tr)[0];
+        face_info->br_w = cv::sum(weight_br)[0];
+        face_info->bl_w = cv::sum(weight_bl)[0];
     }
 
     cv::Mat grad_x;
