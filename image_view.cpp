@@ -172,7 +172,7 @@ JxlPixelFormat get_pixel_format(const JxlBasicInfo &info)
             return JxlPixelFormat{info.num_color_channels, JXL_TYPE_UINT16, JXL_NATIVE_ENDIAN, 0};
         }
     }
-    throw std::invalid_argument("Unsupported JXL image format");
+    throw std::invalid_argument("Unsupported JXL _image format");
 }
 
 int get_opencv_type(const JxlBasicInfo &info)
@@ -202,7 +202,7 @@ int get_opencv_type(const JxlBasicInfo &info)
     throw std::invalid_argument("Unsupported JXL image format");
 }
 
-cv::Mat read_jxl(const std::filesystem::path &filepath)
+cv::Mat read_jxl(const std::filesystem::path &filepath, cv::Mat &mask)
 {
     std::ifstream file(filepath, std::ios::binary);
     if (!file)
@@ -230,6 +230,8 @@ cv::Mat read_jxl(const std::filesystem::path &filepath)
 
     cv::Mat img;
     std::vector<uint8_t> icc_profile;
+
+    int current_buffer = 0;
 
     for (;;)
     {
@@ -290,13 +292,29 @@ cv::Mat read_jxl(const std::filesystem::path &filepath)
         else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER)
         {
             size_t buffer_size;
-            auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
-            if (JXL_DEC_SUCCESS != res)
+            size_t pixels_buffer_size;
+            if (current_buffer == 0)
             {
-                std::cout << "JxlDecoderImageOutBufferSize failed " << res << std::endl;
-                // return cv::Mat();
+                auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
+                if (JXL_DEC_SUCCESS != res)
+                {
+                    std::cout << "JxlDecoderImageOutBufferSize failed " << res << std::endl;
+                    // return cv::Mat();
+                }
+                pixels_buffer_size = img.elemSize() * img.total();
             }
-            size_t pixels_buffer_size = img.elemSize() * img.total();
+            else
+            {
+                auto res = JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size);
+                if (JXL_DEC_SUCCESS != res)
+                {
+                    std::cout << "JxlDecoderExtraChannelBufferSize failed " << res << std::endl;
+                    // return cv::Mat();
+                }
+                mask = cv::Mat(info.ysize, info.xsize, CV_8UC1);
+                pixels_buffer_size = mask.elemSize() * mask.total();
+            }
+
             if (buffer_size != pixels_buffer_size)
             {
                 std::cout << "Invalid out buffer size " << buffer_size << " " << pixels_buffer_size << std::endl;
@@ -310,6 +328,7 @@ cv::Mat read_jxl(const std::filesystem::path &filepath)
                 std::cout << "JxlDecoderSetImageOutBuffer failed" << std::endl;
                 return cv::Mat();
             }
+            current_buffer++;
         }
         else if (status == JXL_DEC_FULL_IMAGE)
         {
@@ -477,26 +496,27 @@ std::vector<cv::Point2f> ImageView::get_pixel_coords(const std::vector<Eigen::Ve
     return pixels;
 }
 
-cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max) const
+cv::Mat get_tile(const std::vector<cv::Point2f> &corners, cv::Mat img, size_t tile_width, const std::vector<float> &scale,
+                 int interp_type, int border_mode, bool preserve_max)
 {
     std::vector<cv::Point2f> tile_corners;
     tile_corners.push_back(cv::Point2f(-0.5, -0.5));
-    tile_corners.push_back(cv::Point2f(_tile_width - 0.5, -0.5));
-    tile_corners.push_back(cv::Point2f(_tile_width - 0.5, _tile_width - 0.5));
-    tile_corners.push_back(cv::Point2f(-0.5, _tile_width - 0.5));
+    tile_corners.push_back(cv::Point2f(tile_width - 0.5, -0.5));
+    tile_corners.push_back(cv::Point2f(tile_width - 0.5, tile_width - 0.5));
+    tile_corners.push_back(cv::Point2f(-0.5, tile_width - 0.5));
 
     cv::Mat warp = cv::getPerspectiveTransform(corners, tile_corners);
-    cv::Mat tile(_tile_width, _tile_width, image.type());
-    cv::warpPerspective(image, tile, warp, tile.size(), interp_type, border_mode);
-    if (!_scale.empty())
+    cv::Mat tile(tile_width, tile_width, img.type());
+    cv::warpPerspective(img, tile, warp, tile.size(), interp_type, border_mode);
+    if (!scale.empty())
     {
-        if (image.channels() == 3 && _scale.size() == 3)
+        if (img.channels() == 3 && scale.size() == 3)
         {
-            cv::multiply(tile, cv::Scalar(_scale[0], _scale[1], _scale[2]), tile, 1, tile.type());
+            cv::multiply(tile, cv::Scalar(scale[0], scale[1], scale[2]), tile, 1, tile.type());
         }
-        else if (image.channels() == 1)
+        else if (img.channels() == 1)
         {
-            tile *= _scale[0];
+            tile *= scale[0];
         }
         else
         {
@@ -508,7 +528,7 @@ cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_t
     {
         if (tile.type() != CV_8UC1 && tile.type() != CV_16UC1)
         {
-            std::cout << "Cannot preserve max, image type unsupported: " << tile.type() << std::endl;
+            std::cout << "Cannot preserve max, _image type unsupported: " << tile.type() << std::endl;
             return tile;
         }
         float max_edge_length = 0;
@@ -517,19 +537,19 @@ cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_t
             float edge_length = cv::norm(corners[(i + 1) % 4] - corners[i]);
             max_edge_length = std::max(edge_length, max_edge_length);
         }
-        int tile_width = ceil(1.414 * max_edge_length);
+        int temp_width = ceil(1.414 * max_edge_length);
         tile_corners[0] = cv::Point2f(-0.5, -0.5);
-        tile_corners[1] = cv::Point2f(tile_width - 0.5, -0.5);
-        tile_corners[2] = cv::Point2f(tile_width - 0.5, tile_width - 0.5);
-        tile_corners[3] = cv::Point2f(-0.5, tile_width - 0.5);
+        tile_corners[1] = cv::Point2f(temp_width - 0.5, -0.5);
+        tile_corners[2] = cv::Point2f(temp_width - 0.5, temp_width - 0.5);
+        tile_corners[3] = cv::Point2f(-0.5, temp_width - 0.5);
         warp = cv::getPerspectiveTransform(corners, tile_corners);
-        cv::Mat max_preserving_tile(tile_width, tile_width, image.type());
-        cv::warpPerspective(image, max_preserving_tile, warp, max_preserving_tile.size(), cv::INTER_NEAREST, cv::BORDER_CONSTANT);
+        cv::Mat max_preserving_tile(temp_width, temp_width, img.type());
+        cv::warpPerspective(img, max_preserving_tile, warp, max_preserving_tile.size(), cv::INTER_NEAREST, cv::BORDER_CONSTANT);
         cv::Point max_loc;
         double max_val;
         cv::minMaxLoc(max_preserving_tile, NULL, &max_val, NULL, &max_loc);
-        int i = round((max_loc.y + 0.5) * (float)_tile_width / (float)tile_width - 0.5);
-        int j = round((max_loc.x + 0.5) * (float)_tile_width / (float)tile_width - 0.5);
+        int i = round((max_loc.y + 0.5) * (float)tile_width / (float)temp_width - 0.5);
+        int j = round((max_loc.x + 0.5) * (float)tile_width / (float)temp_width - 0.5);
         if (tile.type() == CV_16UC1)
         {
             // std::cout << "tile width: " << tile_width << ", max " << max_val << " at " << max_loc << ": (" << i << "," << j << "), was " << (int)tile.at<uint16_t>(i, j) << std::endl;
@@ -543,6 +563,11 @@ cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_t
     }
 
     return tile;
+}
+
+cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max) const
+{
+    return get_tile(corners, _image, _tile_width, _scale, interp_type, border_mode, preserve_max);
 }
 
 void ImageView::SetScale(const std::vector<float> &scale)
@@ -567,7 +592,7 @@ bool ImageView::IsLwir() const
 
 bool ImageView::IsImageLoaded() const
 {
-    return !image.empty();
+    return !_image.empty();
 }
 
 std::filesystem::path ImageView::ImagePath() const
@@ -595,7 +620,7 @@ inline bool quad_good(const std::vector<cv::Point2f> &corners)
 
 bool ImageView::valid_pixel(cv::Point2f pixel) const
 {
-    return pixel.x >= 0 && pixel.x <= image.cols - 1 && pixel.y >= 0 && pixel.y <= image.rows - 1;
+    return pixel.x >= 0 && pixel.x <= _image.cols - 1 && pixel.y >= 0 && pixel.y <= _image.rows - 1;
 }
 
 std::size_t ImageView::get_id(void) const
@@ -639,26 +664,23 @@ bool ImageView::intersects(const std::vector<cv::Point2f> &corners) const
 
 void ImageView::load_image(void)
 {
-    image = cv::imread(image_file, cv::IMREAD_ANYDEPTH | cv::IMREAD_UNCHANGED);
-    if (image.channels() == 3)
+    _image = read_jxl(image_file, _mask);
+    if (_mask.empty())
     {
-        cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
-    }
-    if (image.empty())
-    {
-        image = read_jxl(image_file);
+        _mask = 255 * cv::Mat::ones(_image.rows, _image.cols, CV_8UC1);
     }
 }
 
 void ImageView::release_image(void)
 {
-    image.release();
+    _image.release();
+    _mask.release();
 }
 
 void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
                               QuadInfo *face_info) const
 {
-    assert(!image.empty());
+    assert(!_image.empty());
     face_info->fully_visible = false;
     face_info->quality = false;
 
@@ -712,14 +734,11 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
     }
     else
     {
-        cv::Mat mask = GetTile(corners, cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max);
-        if (mask.channels() == 3)
+        cv::Mat mask = get_tile(corners, _mask, _tile_width, _scale,
+                                cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max);
+        if (mask.channels() == 3 || mask.type() != CV_8U)
         {
-            cv::cvtColor(mask, mask, cv::COLOR_BGR2GRAY);
-        }
-        if (mask.type() != CV_8U)
-        {
-            mask.convertTo(mask, CV_8U);
+            throw std::runtime_error("bad mask format");
         }
         face_info->num_valid_pixels = cv::countNonZero(mask);
         cv::Mat weight_tl, weight_tr, weight_br, weight_bl;

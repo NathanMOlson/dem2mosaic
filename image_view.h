@@ -59,7 +59,8 @@ private:
     Eigen::Matrix<float, 4, 4> _world_to_cam;
     std::string image_file;
     double _capture_time;
-    cv::Mat image;
+    cv::Mat _image;
+    cv::Mat _mask;
     std::string _serial_number;
     size_t _num_channels;
     std::string _spectral_band;
