@@ -723,7 +723,7 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
         throw std::runtime_error("bad mask format");
     }
     face_info->num_valid_pixels = cv::countNonZero(mask);
-    if(face_info->num_valid_pixels == 0)
+    if (face_info->num_valid_pixels == 0)
     {
         return;
     }
@@ -766,6 +766,11 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
         face_info->tr_w = cv::sum(weight_tr)[0];
         face_info->br_w = cv::sum(weight_br)[0];
         face_info->bl_w = cv::sum(weight_bl)[0];
+    }
+
+    if (!face_info->fully_visible)
+    {
+        return;
     }
 
     cv::Mat grad_x;
