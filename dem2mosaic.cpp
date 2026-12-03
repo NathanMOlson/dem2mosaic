@@ -197,7 +197,7 @@ cv::Mat view_selection(DataCosts const &data_costs, const QuadMesh &mesh,
 }
 
 std::vector<std::vector<QuadInfo>> calculate_face_projection_infos(const QuadMesh &mesh,
-                                                                   const std::vector<ImageView> &image_views,
+                                                                   std::vector<ImageView> &image_views,
                                                                    std::vector<TemperatureCompensation *> *temp_comp_per_view)
 {
     std::vector<std::vector<QuadInfo>> face_projection_infos(mesh.NumFaces());
@@ -217,7 +217,7 @@ std::vector<std::vector<QuadInfo>> calculate_face_projection_infos(const QuadMes
 
     for (size_t k = 0; k < num_views; ++k)
     {
-        ImageView image_view = image_views.at(k);
+        ImageView &image_view = image_views.at(k);
         std::string sn = image_view.get_serial_number();
         if (camera_ids.count(sn) == 0)
         {
@@ -269,7 +269,7 @@ std::vector<std::vector<QuadInfo>> calculate_face_projection_infos(const QuadMes
         for (std::int32_t k = 0; k < num_views; ++k)
         {
 #endif
-            ImageView image_view = image_views.at(k);
+            ImageView &image_view = image_views.at(k);
             std::string sn = image_view.get_serial_number();
             int camera_id = camera_ids[sn];
             if (temp_comp_per_view != nullptr)
@@ -283,6 +283,7 @@ std::vector<std::vector<QuadInfo>> calculate_face_projection_infos(const QuadMes
                 std::cout << "Failed to load image: " << image_view.ImagePath() << std::endl;
                 continue;
             }
+            image_view.LoadMaxVal();
 
             Eigen::Vector3f const &view_pos = image_view.get_pos();
             Eigen::Vector3f const &viewing_direction = image_view.get_viewing_direction();
@@ -469,8 +470,26 @@ void brightness_balance(std::vector<ImageView> &image_views, std::vector<std::ve
         }
     }
 
+    const float desired_max = 65535;
+    float overall_scale = desired_max;
     for (size_t k = 0; k < num_views; k++)
     {
+        uint16_t high = image_views[k].GetMaxVal();
+        for (float &scale : image_scales[k])
+        {
+            if (high * overall_scale * scale > desired_max)
+            {
+                overall_scale = desired_max / high;
+            }
+        }
+    }
+
+    for (size_t k = 0; k < num_views; k++)
+    {
+        for (float &scale : image_scales[k])
+        {
+            scale *= overall_scale;
+        }
         image_views[k].SetScale(image_scales[k]);
     }
     for (size_t k = 0; k < face_projection_infos.size(); k++)
@@ -906,6 +925,7 @@ cv::Mat create_mosaic(std::vector<ImageView> &image_views, const QuadMesh &mesh,
 
     int num_channels = adjustments.channels();
     cv::Mat mosaic = cv::Mat::zeros(labels.rows * tile_width, labels.cols * tile_width, CV_16UC(num_channels));
+    constexpr bool force_16_bit = true;
 
     for (size_t k = 0; k < image_views.size(); k++)
     {
@@ -925,7 +945,7 @@ cv::Mat create_mosaic(std::vector<ImageView> &image_views, const QuadMesh &mesh,
 
                     std::vector<cv::Point2f> corner_pixels = image_views[k].get_pixel_coords(corner_points);
 
-                    cv::Mat tile = image_views[k].GetTile(corner_pixels, cv::INTER_LINEAR, cv::BORDER_CONSTANT, preserve_max);
+                    cv::Mat tile = image_views[k].GetTile(corner_pixels, cv::INTER_LINEAR, cv::BORDER_CONSTANT, preserve_max, force_16_bit);
 
                     std::vector<cv::Mat> channel_adjustments;
                     for (int channel = 0; channel < num_channels; channel++)
@@ -1142,7 +1162,7 @@ int main(int argc, char **argv)
     std::cout << "Local seam leveling" << std::endl;
     cv::Mat local_adjustments = local_seam_leveling(labels, mosaic);
     std::cout << "Local seam leveling at: " << std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t1).count() << std::endl;
-    cv::add(mosaic, local_adjustments, mosaic, cv::noArray(), CV_16U);
+    cv::add(mosaic, local_adjustments, mosaic, cv::noArray(), mosaic.type());
 
     if (write_intermediate_results)
     {

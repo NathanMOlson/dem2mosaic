@@ -64,6 +64,7 @@ private:
     std::string _serial_number;
     size_t _num_channels;
     std::string _spectral_band;
+    int _bit_depth;
 
     cv::Mat _weight_tl;
     cv::Mat _weight_tr;
@@ -72,6 +73,7 @@ private:
 
     std::shared_ptr<Undistorter> _undistorter;
     std::vector<float> _scale;
+    std::optional<uint16_t> _max_val;
 
     static constexpr size_t _tile_width = 32;
 
@@ -105,13 +107,17 @@ public:
               std::shared_ptr<Undistorter> undistorter,
               const std::filesystem::path &image_file);
 
-    cv::Mat GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max) const;
+    cv::Mat GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max, bool force_16_bit) const;
     void SetScale(const std::vector<float> &scale);
     std::vector<float> GetScale() const;
     size_t NumChannels() const;
+    int BitDepth() const;
     bool IsLwir() const;
 
     bool IsImageLoaded() const;
+
+    void LoadMaxVal(void);
+    uint16_t GetMaxVal(void) const;
 
     std::filesystem::path ImagePath() const;
 

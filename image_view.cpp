@@ -367,9 +367,11 @@ std::optional<std::string> exif_read_string_tag(ExifData *exif, ExifIfd ifd, Exi
     return std::string(buf);
 }
 
-std::string extract_serial_number_and_channels(const std::filesystem::path jxl, size_t &num_channels, std::string &spectral_band)
+std::string extract_serial_number_and_channels(const std::filesystem::path jxl, size_t &num_channels, std::string &spectral_band, int &bit_depth)
 {
-    num_channels = extract_jxl_basic_info(jxl).num_color_channels;
+    JxlBasicInfo info = extract_jxl_basic_info(jxl);
+    num_channels = info.num_color_channels;
+    bit_depth = info.bits_per_sample;
 
     std::vector<uint8_t> raw = extract_jxl_box(jxl, "Exif");
 
@@ -479,7 +481,7 @@ ImageView::ImageView(std::size_t id, const Eigen::Vector3f &translation,
     cv::rotate(_weight_br, _weight_tr, cv::ROTATE_90_COUNTERCLOCKWISE);
     cv::rotate(_weight_br, _weight_bl, cv::ROTATE_90_CLOCKWISE);
 
-    _serial_number = extract_serial_number_and_channels(image_file, _num_channels, _spectral_band);
+    _serial_number = extract_serial_number_and_channels(image_file, _num_channels, _spectral_band, _bit_depth);
 }
 
 cv::Point2f ImageView::get_pixel_coords(Eigen::Vector3f const &vertex) const
@@ -506,7 +508,7 @@ std::vector<cv::Point2f> ImageView::get_pixel_coords(const std::vector<Eigen::Ve
 }
 
 cv::Mat get_tile(const std::vector<cv::Point2f> &corners, cv::Mat img, size_t tile_width, const std::vector<float> &scale,
-                 int interp_type, int border_mode, bool preserve_max)
+                 int interp_type, int border_mode, bool preserve_max, bool force_16_bit)
 {
     std::vector<cv::Point2f> tile_corners;
     tile_corners.push_back(cv::Point2f(-0.5, -0.5));
@@ -521,11 +523,25 @@ cv::Mat get_tile(const std::vector<cv::Point2f> &corners, cv::Mat img, size_t ti
     {
         if (img.channels() == 3 && scale.size() == 3)
         {
-            cv::multiply(tile, cv::Scalar(scale[0], scale[1], scale[2]), tile, 1, tile.type());
+            if (force_16_bit)
+            {
+                cv::multiply(tile, cv::Scalar(scale[0], scale[1], scale[2]), tile, 1, CV_16UC3);
+            }
+            else
+            {
+                cv::multiply(tile, cv::Scalar(scale[0], scale[1], scale[2]), tile, 1, tile.type());
+            }
         }
-        else if (img.channels() == 1)
+        else if (img.channels() == 1 && scale.size() == 1)
         {
-            tile *= scale[0];
+            if (force_16_bit)
+            {
+                tile.convertTo(tile, CV_16U, scale[0]);
+            }
+            else
+            {
+                tile *= scale[0];
+            }
         }
         else
         {
@@ -574,9 +590,9 @@ cv::Mat get_tile(const std::vector<cv::Point2f> &corners, cv::Mat img, size_t ti
     return tile;
 }
 
-cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max) const
+cv::Mat ImageView::GetTile(const std::vector<cv::Point2f> &corners, int interp_type, int border_mode, bool preserve_max, bool force_16_bit) const
 {
-    return get_tile(corners, _image, _tile_width, _scale, interp_type, border_mode, preserve_max);
+    return get_tile(corners, _image, _tile_width, _scale, interp_type, border_mode, preserve_max, force_16_bit);
 }
 
 void ImageView::SetScale(const std::vector<float> &scale)
@@ -594,6 +610,11 @@ size_t ImageView::NumChannels() const
     return _num_channels;
 }
 
+int ImageView::BitDepth() const
+{
+    return _bit_depth;
+}
+
 bool ImageView::IsLwir() const
 {
     return (_spectral_band == "LWIR") || (_spectral_band.empty() && _num_channels == 1);
@@ -602,6 +623,27 @@ bool ImageView::IsLwir() const
 bool ImageView::IsImageLoaded() const
 {
     return !_image.empty();
+}
+
+void ImageView::LoadMaxVal(void)
+{
+    if (!IsImageLoaded())
+    {
+        throw std::runtime_error("ImageView::load_image() must be called before ImageView::LoadMaxVal()");
+    }
+
+    double high;
+    cv::minMaxLoc(_image, nullptr, &high, nullptr, nullptr);
+    _max_val = high;
+}
+
+uint16_t ImageView::GetMaxVal(void) const
+{
+    if (!_max_val)
+    {
+        throw std::runtime_error("ImageView::LoadMaxVal() must be called before ImageView::GetMaxVal()");
+    }
+    return *_max_val;
 }
 
 std::filesystem::path ImageView::ImagePath() const
@@ -707,9 +749,8 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
 
     float gmi = 0;
     constexpr bool preserve_max = false;
-    cv::Mat tile = GetTile(corners, cv::INTER_LINEAR, cv::BORDER_REPLICATE, preserve_max);
-    cv::Mat tile_f;
-    tile.convertTo(tile_f, CV_32F);
+    constexpr bool force_16_bit = false;
+    cv::Mat tile = GetTile(corners, cv::INTER_LINEAR, cv::BORDER_REPLICATE, preserve_max, force_16_bit);
 
     face_info->tl.reserve(tile.channels());
     face_info->tr.reserve(tile.channels());
@@ -717,7 +758,7 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
     face_info->bl.reserve(tile.channels());
 
     cv::Mat mask = get_tile(corners, _mask, _tile_width, _scale,
-                            cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max);
+                            cv::INTER_NEAREST, cv::BORDER_CONSTANT, preserve_max, force_16_bit);
     if (mask.channels() == 3 || mask.type() != CV_8U)
     {
         throw std::runtime_error("bad mask format");
@@ -729,6 +770,8 @@ void ImageView::get_face_info(const std::vector<cv::Point2f> &corners,
     }
     face_info->fully_visible = (face_info->num_valid_pixels == _tile_width * _tile_width);
 
+    cv::Mat tile_f;
+    tile.convertTo(tile_f, CV_32F);
     std::vector<cv::Mat> tile_channels;
     cv::split(tile_f, tile_channels);
     if (face_info->fully_visible)
