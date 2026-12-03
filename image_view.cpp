@@ -23,6 +23,7 @@
 #include <libexif/exif-data.h>
 #include <jxl/decode.h>
 #include <jxl/decode_cxx.h>
+#include <omp.h>
 using json = nlohmann::json;
 
 #define EXIF_TAG_CAMERA_LABEL ((ExifTag)0xc7a1)
@@ -913,17 +914,29 @@ std::vector<ImageView> generate_image_views(const std::filesystem::path &json_fi
         undistorters[key] = create_undistorter(value);
     }
 
-    int i = 0;
+    std::vector<std::string> keys;
+    std::vector<json> values;
     for (auto &[key, value] : data[0]["shots"].items())
     {
+        keys.push_back(key);
+        values.push_back(value);
+    }
+
+#pragma omp parallel for schedule(dynamic)
+    for (size_t i = 0; i < keys.size(); ++i)
+    {
+        const std::string &key = keys[i];
+        const auto &value = values[i];
         Eigen::Vector3f translation(value["translation"][0], value["translation"][1], value["translation"][2]);
         Eigen::Vector3f rotation(value["rotation"][0], value["rotation"][1], value["rotation"][2]);
         double capture_time = value["capture_time"];
         std::filesystem::path image_path = json_file.parent_path() / std::filesystem::path("images") / key;
-        image_views.push_back(ImageView(i, translation, rotation, capture_time, undistorters[value["camera"]], image_path));
-
-        i++;
+        ImageView image_view(i, translation, rotation, capture_time, undistorters[value["camera"]], image_path);
+#pragma omp critical
+        image_views.emplace_back(image_view);
     }
+    std::sort(image_views.begin(), image_views.end(), [](const ImageView &a, const ImageView &b)
+              { return a.get_id() < b.get_id(); });
     return image_views;
 }
 
